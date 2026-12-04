@@ -100,11 +100,9 @@ dir.create(netpath, showWarnings = FALSE, recursive = TRUE)
 # 4. 计算相关矩阵，并截断负值以避免 igraph 模块度报错
 # ============================================================
 
-# 使用 corMicro 单独计算 Spearman 相关矩阵
-# 参数与原 network.pip 调用保持一致
 cor_result <- corMicro(
   ps = ps,
-  N = 500,
+  N = 200,
   r.threshold = 0.6,
   p.threshold = 0.05,
   method = "spearman"
@@ -121,77 +119,124 @@ saveRDS(cortab, paste0(netpath, "cor.matrix.pos.rds"))
 # 5. 基于正相关矩阵进行模块划分和布局
 # ============================================================
 
-# 使用 model_maptree2 完成模块化布局
-# 不再经过 network.pip()，从而绕过其内部的模块度计算
 layout_result <- model_maptree2(
   cor = cortab,
   method = "cluster_fast_greedy"
 )
 
-node <- layout_result[[1]]
+node   <- layout_result[[1]]
 module <- layout_result[[2]]
 
 # 构建 igraph 对象以计算节点属性
 ig <- make_igraph(cortab)
 
-# 将 igraph 属性合并到节点表
-node$igraph.degree <- igraph::degree(ig)[match(node$ID, igraph::V(ig)$name)]
+# 安全检查：igraph 顶点数
+n_ig_v <- length(igraph::V(ig))
+n_ig_e <- length(igraph::E(ig))
+cat("igraph 顶点数：", n_ig_v, "，边数：", n_ig_e, "\n")
 
-# 合并分类学信息（Phylum）
-tax_df <- as.data.frame(Tax)
-tax_df$ID <- rownames(tax_df)
-
-if ("Phylum" %in% colnames(tax_df)) {
-  node <- merge(node, tax_df[, c("ID", "Phylum")], by = "ID", all.x = TRUE)
-} else {
-  # 若无 Phylum 列，尝试使用 Kingdom 或第一个分类列
-  first_tax_col <- colnames(tax_df)[1]
-  node <- merge(node, tax_df[, c("ID", first_tax_col)], by = "ID", all.x = TRUE)
-  colnames(node)[ncol(node)] <- "Phylum"
+if (n_ig_v == 0) {
+  stop("make_igraph(cortab) 返回了空图：cortab 中可能不存在任何有效正相关边，",
+       "请检查 corMicro 结果或阈值设置。")
 }
 
-# ============================================================
-# 6. 提取边数据用于可视化
-# ============================================================
-
-# 从正相关矩阵中提取上三角非零元素作为边
-edge <- data.frame(
-  X1 = character(0),
-  X2 = character(0),
-  cor = numeric(0)
-)
-
-for (i in 1:(nrow(cortab) - 1)) {
-  for (j in (i + 1):ncol(cortab)) {
-    if (cortab[i, j] != 0) {
-      edge <- rbind(edge, data.frame(
-        X1 = rownames(cortab)[i],
-        X2 = colnames(cortab)[j],
-        cor = cortab[i, j],
-        stringsAsFactors = FALSE
-      ))
-    }
+# ---- 关键修复：node 的节点 ID 列名是 elements，不是 ID ----
+if (!"elements" %in% colnames(node)) {
+  # 兼容性兜底：若某些版本返回 ID，则重命名为 elements
+  if ("ID" %in% colnames(node)) {
+    colnames(node)[colnames(node) == "ID"] <- "elements"
+  } else {
+    stop("node 中既无 elements 也无 ID 列，实际列名：",
+         paste(colnames(node), collapse = ", "))
   }
 }
 
-# 为边添加坐标（从节点表中匹配）
-node_coords <- node[, c("ID", "X1", "X2")]
-colnames(node_coords) <- c("ID", "x", "y")
+# 按名匹配 degree，避免 NA 索引导致长度塌缩
+ig_names   <- igraph::V(ig)$name
+ig_degrees <- as.numeric(igraph::degree(ig))
+names(ig_degrees) <- ig_names
 
-edge <- merge(edge, node_coords, by.x = "X1", by.y = "ID", all.x = TRUE)
-colnames(edge)[colnames(edge) == "x"] <- "X1_x"
-colnames(edge)[colnames(edge) == "y"] <- "X1_y"
+cat("node 行数:", nrow(node), "\n")
+cat("node$elements 前 5 个:",
+    paste(head(as.character(node$elements), 5), collapse = ", "), "\n")
+cat("igraph 顶点名前 5 个:",
+    paste(head(ig_names, 5), collapse = ", "), "\n")
+cat("ID 交集数量:",
+    length(intersect(as.character(node$elements), ig_names)), "\n")
 
-edge <- merge(edge, node_coords, by.x = "X2", by.y = "ID", all.x = TRUE)
-colnames(edge)[colnames(edge) == "x"] <- "X2_x"
-colnames(edge)[colnames(edge) == "y"] <- "X2_y"
+deg_vec <- ig_degrees[as.character(node$elements)]
+if (all(is.na(deg_vec))) {
+  # 尝试去除下划线/空格等常见格式差异后再匹配一次
+  clean <- function(x) gsub("[_[:space:]]", "", x)
+  deg_vec <- ig_degrees[match(clean(as.character(node$elements)), clean(ig_names))]
+  if (all(is.na(deg_vec))) {
+    warning("node$elements 与 igraph 顶点名完全不匹配，degree 将全部设为 0。",
+            "请检查 cortab 的行列名格式是否与 model_maptree2 输出一致。")
+  }
+}
+
+node$igraph.degree <- as.numeric(deg_vec)
+node$igraph.degree[is.na(node$igraph.degree)] <- 0
+
+# 合并分类学信息（Phylum）
+tax_df <- as.data.frame(Tax, stringsAsFactors = FALSE)
+tax_df$ID <- rownames(tax_df)
+
+if ("Phylum" %in% colnames(tax_df)) {
+  phy_col <- "Phylum"
+} else {
+  phy_col <- colnames(tax_df)[1]
+}
+
+phy_df <- tax_df[, c("ID", phy_col), drop = FALSE]
+colnames(phy_df) <- c("ID", "Phylum")
+
+# 若 node 中已有同名列，先删掉避免 merge 产生 .x/.y 后缀
+if ("Phylum" %in% colnames(node)) node$Phylum <- NULL
+
+# ---- 关键修复：merge 按 elements ↔ ID ----
+node <- merge(node, phy_df, by.x = "elements", by.y = "ID", all.x = TRUE)
+
+# ============================================================
+# 6. 提取边数据用于可视化（向量化取代双重 for 循环）
+# ============================================================
+
+# 6.1 向量化提取上三角非零元素
+idx <- which(upper.tri(cortab), arr.ind = TRUE)
+idx <- idx[cortab[idx] != 0, , drop = FALSE]
+
+edge <- data.frame(
+  X1 = rownames(cortab)[idx[, 1]],
+  X2 = colnames(cortab)[idx[, 2]],
+  cor = cortab[idx],
+  stringsAsFactors = FALSE
+)
+
+# 6.2 为边添加坐标（使用 match 替代 merge，速度极快）
+# node 的节点 ID 列是 elements，坐标为 X1/X2
+node_coords <- data.frame(
+  ID = as.character(node$elements),
+  x  = node$X1,
+  y  = node$X2,
+  stringsAsFactors = FALSE
+)
+
+edge$X1_x <- node_coords$x[match(edge$X1, node_coords$ID)]
+edge$X1_y <- node_coords$y[match(edge$X1, node_coords$ID)]
+edge$X2_x <- node_coords$x[match(edge$X2, node_coords$ID)]
+edge$X2_y <- node_coords$y[match(edge$X2, node_coords$ID)]
+
+# 剔除坐标缺失的边（防止某些边对应的节点未在 node 表中）
+edge <- edge[!is.na(edge$X1_x) & !is.na(edge$X2_x), , drop = FALSE]
 
 # ============================================================
 # 7. 绘制网络图
 # ============================================================
 
-# 图1：基础网络图（使用 ggClusterNet 的默认风格，若有对应绘图对象可直接使用）
-# 此处直接使用自定义 ggplot 绘制，兼容原有第二个图的风格
+# 作图前把 X1/X2 重命名为 x/y，保证 aes(x, y) 能取到列
+node_plot <- node
+colnames(node_plot)[colnames(node_plot) == "X1"] <- "x"
+colnames(node_plot)[colnames(node_plot) == "X2"] <- "y"
 
 p <- ggplot() +
   geom_segment(
@@ -203,7 +248,7 @@ p <- ggplot() +
   geom_point(
     aes(x, y, fill = Phylum, size = igraph.degree),
     pch = 21,
-    data = node,
+    data = node_plot,
     color = "white"
   ) +
   scale_colour_gradient(low = "#66c2a4", high = "#BC80BD") +
@@ -211,12 +256,11 @@ p <- ggplot() +
   scale_x_continuous(breaks = NULL) +
   scale_y_continuous(breaks = NULL) +
   theme(
-    panel.background = element_blank(),
-    plot.title = element_text(hjust = 0.5),
-    axis.title.x = element_blank(),
-    axis.title.y = element_blank(),
-    legend.background = element_rect(colour = NA),
     panel.background = element_rect(fill = "white", colour = NA),
+    plot.title       = element_text(hjust = 0.5),
+    axis.title.x     = element_blank(),
+    axis.title.y     = element_blank(),
+    legend.background = element_rect(colour = NA),
     panel.grid.minor = element_blank(),
     panel.grid.major = element_blank()
   )
@@ -233,4 +277,3 @@ write.table(edge, paste0(netpath, "edge_pos.tsv"),
 cat("网络分析完成。\n")
 cat("相关矩阵（负值已截断）:", paste0(netpath, "cor.matrix.pos.rds"), "\n")
 cat("网络图:", paste0(opts$output, "Spearman_network_pos.pdf"), "\n")
-
